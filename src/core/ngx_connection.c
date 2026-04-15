@@ -14,6 +14,9 @@ ngx_os_io_t  ngx_io;
 
 
 static void ngx_drain_connections(ngx_cycle_t *cycle);
+#if (NGX_HAVE_UNIX_DOMAIN)
+static ngx_uint_t ngx_unix_sock_is_abstract(ngx_listening_t *ls);
+#endif
 
 
 ngx_listening_t *
@@ -661,15 +664,17 @@ ngx_open_listening_sockets(ngx_cycle_t *cycle)
                 name = ls[i].addr_text.data + sizeof("unix:") - 1;
                 mode = (S_IRUSR|S_IWUSR|S_IRGRP|S_IWGRP|S_IROTH|S_IWOTH);
 
-                if (chmod((char *) name, mode) == -1) {
-                    ngx_log_error(NGX_LOG_EMERG, cycle->log, ngx_errno,
-                                  "chmod() \"%s\" failed", name);
-                }
-
-                if (ngx_test_config) {
-                    if (ngx_delete_file(name) == NGX_FILE_ERROR) {
+                if (!ngx_unix_sock_is_abstract(&ls[i])) {
+                    if (chmod((char *) name, mode) == -1) {
                         ngx_log_error(NGX_LOG_EMERG, cycle->log, ngx_errno,
-                                      ngx_delete_file_n " %s failed", name);
+                                      "chmod() \"%s\" failed", name);
+                    }
+
+                    if (ngx_test_config) {
+                        if (ngx_delete_file(name) == NGX_FILE_ERROR) {
+                            ngx_log_error(NGX_LOG_EMERG, cycle->log, ngx_errno,
+                                          ngx_delete_file_n " %s failed", name);
+                        }
                     }
                 }
             }
@@ -1188,9 +1193,11 @@ ngx_close_listening_sockets(ngx_cycle_t *cycle)
         {
             u_char *name = ls[i].addr_text.data + sizeof("unix:") - 1;
 
-            if (ngx_delete_file(name) == NGX_FILE_ERROR) {
-                ngx_log_error(NGX_LOG_EMERG, cycle->log, ngx_socket_errno,
-                              ngx_delete_file_n " %s failed", name);
+            if (!ngx_unix_sock_is_abstract(&ls[i])) {
+                if (ngx_delete_file(name) == NGX_FILE_ERROR) {
+                    ngx_log_error(NGX_LOG_EMERG, cycle->log, ngx_socket_errno,
+                                  ngx_delete_file_n " %s failed", name);
+                }
             }
         }
 
@@ -1201,6 +1208,25 @@ ngx_close_listening_sockets(ngx_cycle_t *cycle)
 
     cycle->listening.nelts = 0;
 }
+
+
+#if (NGX_HAVE_UNIX_DOMAIN)
+
+static ngx_uint_t
+ngx_unix_sock_is_abstract(ngx_listening_t *ls)
+{
+    struct sockaddr_un  *saun;
+
+    if (ls->socklen <= (socklen_t) offsetof(struct sockaddr_un, sun_path)) {
+        return 0;
+    }
+
+    saun = (struct sockaddr_un *) ls->sockaddr;
+
+    return (saun->sun_path[0] == '\0');
+}
+
+#endif
 
 
 ngx_connection_t *

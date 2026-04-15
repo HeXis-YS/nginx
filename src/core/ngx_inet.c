@@ -14,6 +14,10 @@ static ngx_int_t ngx_parse_inet_url(ngx_pool_t *pool, ngx_url_t *u);
 static ngx_int_t ngx_parse_inet6_url(ngx_pool_t *pool, ngx_url_t *u);
 static ngx_int_t ngx_inet_add_addr(ngx_pool_t *pool, ngx_url_t *u,
     struct sockaddr *sockaddr, socklen_t socklen, ngx_uint_t total);
+#if (NGX_HAVE_UNIX_DOMAIN)
+static socklen_t ngx_unix_sock_set_path(struct sockaddr_un *saun, u_char *path,
+    size_t len, ngx_uint_t abstract);
+#endif
 
 
 in_addr_t
@@ -243,6 +247,11 @@ ngx_sock_ntop(struct sockaddr *sa, socklen_t socklen, u_char *text, size_t len,
 
         if (socklen <= (socklen_t) offsetof(struct sockaddr_un, sun_path)) {
             p = ngx_snprintf(text, len, "unix:%Z");
+
+        } else if (saun->sun_path[0] == '\0') {
+            n = ngx_strnlen((u_char *) saun->sun_path + 1,
+                            socklen - offsetof(struct sockaddr_un, sun_path) - 1);
+            p = ngx_snprintf(text, len, "unix:@%*s%Z", n, saun->sun_path + 1);
 
         } else {
             n = ngx_strnlen((u_char *) saun->sun_path,
@@ -712,6 +721,7 @@ ngx_parse_unix_domain_url(ngx_pool_t *pool, ngx_url_t *u)
     u_char              *path, *uri, *last;
     size_t               len;
     struct sockaddr_un  *saun;
+    ngx_uint_t           abstract;
 
     len = u->url.len;
     path = u->url.data;
@@ -737,18 +747,23 @@ ngx_parse_unix_domain_url(ngx_pool_t *pool, ngx_url_t *u)
         return NGX_ERROR;
     }
 
-    u->host.len = len++;
-    u->host.data = path;
+    abstract = (path[0] == '@');
 
-    if (len > sizeof(saun->sun_path)) {
+    if (abstract) {
+        u->host.len = len - 1;
+        u->host.data = path + 1;
+
+    } else {
+        u->host.len = len;
+        u->host.data = path;
+    }
+
+    u->socklen = ngx_unix_sock_set_path((struct sockaddr_un *) &u->sockaddr,
+                                        u->host.data, u->host.len, abstract);
+    if (u->socklen == 0) {
         u->err = "too long path in the unix domain socket";
         return NGX_ERROR;
     }
-
-    u->socklen = sizeof(struct sockaddr_un);
-    saun = (struct sockaddr_un *) &u->sockaddr;
-    saun->sun_family = AF_UNIX;
-    (void) ngx_cpystrn((u_char *) saun->sun_path, path, len);
 
     u->addrs = ngx_pcalloc(pool, sizeof(ngx_addr_t));
     if (u->addrs == NULL) {
@@ -763,12 +778,15 @@ ngx_parse_unix_domain_url(ngx_pool_t *pool, ngx_url_t *u)
     u->family = AF_UNIX;
     u->naddrs = 1;
 
-    saun->sun_family = AF_UNIX;
-    (void) ngx_cpystrn((u_char *) saun->sun_path, path, len);
+    u->addrs[0].socklen = ngx_unix_sock_set_path(saun, u->host.data,
+                                                 u->host.len, abstract);
+    if (u->addrs[0].socklen == 0) {
+        u->err = "too long path in the unix domain socket";
+        return NGX_ERROR;
+    }
 
     u->addrs[0].sockaddr = (struct sockaddr *) saun;
-    u->addrs[0].socklen = sizeof(struct sockaddr_un);
-    u->addrs[0].name.len = len + 4;
+    u->addrs[0].name.len = u->host.len + 5;
     u->addrs[0].name.data = u->url.data;
 
     return NGX_OK;
@@ -781,6 +799,41 @@ ngx_parse_unix_domain_url(ngx_pool_t *pool, ngx_url_t *u)
 
 #endif
 }
+
+
+#if (NGX_HAVE_UNIX_DOMAIN)
+
+static socklen_t
+ngx_unix_sock_set_path(struct sockaddr_un *saun, u_char *path, size_t len,
+    ngx_uint_t abstract)
+{
+    socklen_t  socklen;
+
+    ngx_memzero(saun, sizeof(struct sockaddr_un));
+
+    saun->sun_family = AF_UNIX;
+
+    if (abstract) {
+        if (len >= sizeof(saun->sun_path)) {
+            return 0;
+        }
+
+        ngx_memcpy((u_char *) saun->sun_path + 1, path, len);
+        return offsetof(struct sockaddr_un, sun_path) + len + 1;
+    }
+
+    socklen = offsetof(struct sockaddr_un, sun_path) + len + 1;
+
+    if ((size_t) socklen > sizeof(struct sockaddr_un)) {
+        return 0;
+    }
+
+    (void) ngx_cpystrn((u_char *) saun->sun_path, path, len + 1);
+
+    return socklen;
+}
+
+#endif
 
 
 static ngx_int_t
